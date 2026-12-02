@@ -55,7 +55,7 @@ packages = 'nvidia-utils egl-wayland nvidia-settings opencl-nvidia lib32-opencl-
 chassis_types = "8 9 10 11 31"
 post_install = """
     # nvidia-powerd is not supported by Turing GPUs
-    if ! lspci -d "10de:*:030x" -vm | grep -q 'Device:\\tTU.*'; then
+    if ! lspci -d "10de:*:030x" -vm | grep -q '^Device:[[:blank:]]*TU.*'; then
         systemctl enable nvidia-powerd
     else
         cat << 'EOF' >/etc/modprobe.d/chwd-nvidia.conf
