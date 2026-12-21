@@ -163,8 +163,9 @@ fn fill_profiles(
         if !Path::new(&config_file_path).exists() {
             continue;
         }
-        let profiles = crate::profile::parse_profiles(&config_file_path)
+        let (profiles, invalid) = crate::profile::parse_profiles_with_invalid(&config_file_path)
             .expect("Urgent invalid profiles detected!");
+        invalid_profiles.extend(invalid);
         for profile in profiles {
             if profile.packages.is_empty() {
                 continue;
@@ -180,11 +181,6 @@ fn fill_profiles(
                 continue;
             }
             configs.push(profile);
-        }
-        if let Ok(mut invalid_profile_names) =
-            crate::profile::get_invalid_profiles(&config_file_path)
-        {
-            invalid_profiles.append(&mut invalid_profile_names);
         }
     }
 
