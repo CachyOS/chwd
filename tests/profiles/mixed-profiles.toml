@@ -1,0 +1,14 @@
+[broken]
+cpu_models = "151"
+
+[broken.child]
+cpu_family = "6"
+
+[driver]
+packages = "driver-pkg"
+
+[driver.bad]
+cpu_models = "151"
+
+[driver.good]
+priority = 1

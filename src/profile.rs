@@ -94,77 +94,50 @@ impl Profile {
 }
 
 pub fn parse_profiles(file_path: &str) -> Result<Vec<Profile>> {
-    let mut profiles = vec![];
-    let file_content = fs::read_to_string(file_path)?;
-    let toml_table = file_content.parse::<toml::Table>()?;
-
-    for (key, value) in &toml_table {
-        if !value.is_table() {
-            anyhow::bail!("the value is not table!");
-        }
-        let value_table = value.as_table().unwrap();
-
-        let toplevel_profile = parse_profile(value_table, key);
-        if toplevel_profile.is_err() {
-            continue;
-        }
-
-        for (nested_key, nested_value) in value_table {
-            if !nested_value.is_table() {
-                continue;
-            }
-            let nested_profile_name = format!("{key}.{nested_key}");
-            let mut nested_value_table = nested_value.as_table().unwrap().clone();
-            merge_table_left(&mut nested_value_table, value_table);
-            let nested_profile = parse_profile(&nested_value_table, &nested_profile_name);
-            if nested_profile.is_err() {
-                continue;
-            }
-            let mut nested_profile = nested_profile?;
-            file_path.clone_into(&mut nested_profile.prof_path);
-            profiles.push(nested_profile);
-        }
-        let mut toplevel_profile = toplevel_profile?;
-        file_path.clone_into(&mut toplevel_profile.prof_path);
-        profiles.push(toplevel_profile);
-    }
-
+    let (profiles, _) = parse_profiles_with_invalid(file_path)?;
     Ok(profiles)
 }
 
 pub fn get_invalid_profiles(file_path: &str) -> Result<Vec<String>> {
-    let mut invalid_profile_list = vec![];
+    let (_, invalid_profiles) = parse_profiles_with_invalid(file_path)?;
+    Ok(invalid_profiles)
+}
+
+pub(crate) fn parse_profiles_with_invalid(file_path: &str) -> Result<(Vec<Profile>, Vec<String>)> {
+    let mut profiles = vec![];
+    let mut invalid_profiles = vec![];
     let file_content = fs::read_to_string(file_path)?;
     let toml_table = file_content.parse::<toml::Table>()?;
 
     for (key, value) in &toml_table {
-        if !value.is_table() {
+        let Some(value_table) = value.as_table() else {
             anyhow::bail!("the value is not table!");
-        }
-        let value_table = value.as_table().unwrap();
+        };
 
-        let toplevel_profile = parse_profile(value_table, key);
-        if toplevel_profile.is_err() {
-            invalid_profile_list.push(key.to_owned());
+        let Ok(mut toplevel_profile) = parse_profile(value_table, key) else {
+            invalid_profiles.push(key.to_owned());
             continue;
-        }
+        };
 
         for (nested_key, nested_value) in value_table {
-            if !nested_value.is_table() {
+            let Some(mut nested_value_table) = nested_value.as_table().cloned() else {
                 continue;
-            }
+            };
             let nested_profile_name = format!("{key}.{nested_key}");
-            let mut nested_value_table = nested_value.as_table().unwrap().clone();
             merge_table_left(&mut nested_value_table, value_table);
-            let nested_profile = parse_profile(&nested_value_table, &nested_profile_name);
-            if nested_profile.is_ok() {
+            let Ok(mut nested_profile) = parse_profile(&nested_value_table, &nested_profile_name)
+            else {
+                invalid_profiles.push(nested_profile_name);
                 continue;
-            }
-            invalid_profile_list.push(nested_profile_name);
+            };
+            file_path.clone_into(&mut nested_profile.prof_path);
+            profiles.push(nested_profile);
         }
+        file_path.clone_into(&mut toplevel_profile.prof_path);
+        profiles.push(toplevel_profile);
     }
 
-    Ok(invalid_profile_list)
+    Ok((profiles, invalid_profiles))
 }
 
 // Returns list of profiles available for all devices on current hardware
@@ -613,6 +586,19 @@ mod tests {
 
         assert_eq!(parsed_profiles.len(), 1);
         assert_eq!(parsed_profiles[0], "nvidia-dkms".to_owned());
+    }
+
+    #[test]
+    fn valid_and_invalid_profiles_are_collected_together() {
+        let path = "tests/profiles/mixed-profiles.toml";
+        let (profiles, invalid) = crate::profile::parse_profiles_with_invalid(path).unwrap();
+
+        assert_eq!(invalid, ["broken", "driver.bad"]);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "driver.good");
+        assert_eq!(profiles[0].packages, "driver-pkg");
+        assert_eq!(profiles[1].name, "driver");
+        assert!(profiles.iter().all(|profile| profile.prof_path == path));
     }
 
     #[test]
