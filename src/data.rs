@@ -323,8 +323,87 @@ fn get_all_devices_from_gc_versions(
     found_indices
 }
 
+trait SystemProbe {
+    fn product_name(&self) -> Option<String>;
+    fn board_name(&self) -> Option<String>;
+    fn chassis_type(&self) -> Option<String>;
+    fn cpu_info(&self) -> Option<crate::hwd_misc::CpuInfo>;
+    fn is_hybrid_cpu(&self) -> bool;
+    fn gc_versions(&self) -> Option<Vec<(String, String)>>;
+    fn environment_type(&self) -> Option<String>;
+}
+
+struct SysfsProbe<'a> {
+    dmi_dir: &'a Path,
+    cpuinfo_path: &'a Path,
+    cpu_atom_path: &'a Path,
+    amdgpu_dir: &'a Path,
+    environment_override: Option<Option<&'a str>>,
+}
+
+impl SysfsProbe<'static> {
+    fn host() -> Self {
+        Self {
+            dmi_dir: Path::new("/sys/devices/virtual/dmi/id"),
+            cpuinfo_path: Path::new("/proc/cpuinfo"),
+            cpu_atom_path: Path::new("/sys/devices/cpu_atom/cpus"),
+            amdgpu_dir: Path::new("/sys/bus/pci/drivers/amdgpu"),
+            environment_override: None,
+        }
+    }
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+impl SystemProbe for SysfsProbe<'_> {
+    fn product_name(&self) -> Option<String> {
+        read_trimmed(&self.dmi_dir.join("product_name"))
+    }
+
+    fn board_name(&self) -> Option<String> {
+        read_trimmed(&self.dmi_dir.join("board_name"))
+    }
+
+    fn chassis_type(&self) -> Option<String> {
+        read_trimmed(&self.dmi_dir.join("chassis_type"))
+    }
+
+    fn cpu_info(&self) -> Option<crate::hwd_misc::CpuInfo> {
+        crate::hwd_misc::get_cpu_info_from(self.cpuinfo_path)
+    }
+
+    fn is_hybrid_cpu(&self) -> bool {
+        crate::hwd_misc::is_hybrid_cpu_at(self.cpu_atom_path)
+    }
+
+    fn gc_versions(&self) -> Option<Vec<(String, String)>> {
+        crate::hwd_misc::get_gc_versions_in(self.amdgpu_dir)
+    }
+
+    fn environment_type(&self) -> Option<String> {
+        if let Some(env_override) = self.environment_override {
+            return env_override.map(str::to_owned);
+        }
+        Exec::cmd("systemd-detect-virt")
+            .arg("--vm")
+            .capture()
+            .ok()
+            .map(|out| out.stdout_str().trim().to_owned())
+    }
+}
+
 #[must_use]
 pub fn get_all_devices_of_profile(devices: &ListOfDevicesT, profile: &Profile) -> Vec<usize> {
+    get_all_devices_of_profile_with_probe(devices, profile, &SysfsProbe::host())
+}
+
+fn get_all_devices_of_profile_with_probe(
+    devices: &ListOfDevicesT,
+    profile: &Profile,
+    probe: &impl SystemProbe,
+) -> Vec<usize> {
     let mut found_indices = vec![];
 
     let dev_name_re: Option<Regex> = profile
@@ -343,63 +422,57 @@ pub fn get_all_devices_of_profile(devices: &ListOfDevicesT, profile: &Profile) -
         .map(|board_pattern| Regex::new(board_pattern).expect("Failed to initialize regex"));
 
     if let Some(product_name_re) = &product_name_re {
-        let product_name = fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
-            .expect("Failed to read product name");
-        let product_name = product_name.trim();
-        if !product_name_re.is_match(product_name) {
+        let Some(product_name) = probe.product_name() else {
+            return vec![];
+        };
+        if !product_name_re.is_match(&product_name) {
             return vec![];
         }
     }
 
     if let Some(board_name_re) = &board_name_re {
-        if let Ok(board_name) = fs::read_to_string("/sys/devices/virtual/dmi/id/board_name") {
-            let board_name = board_name.trim();
-            if !board_name_re.is_match(board_name) {
-                return vec![];
-            }
-        } else {
+        let Some(board_name) = probe.board_name() else {
             // Safely skip if the DMI file is missing (e.g., default QEMU/Proxmox VMs)
+            return vec![];
+        };
+        if !board_name_re.is_match(&board_name) {
             return vec![];
         }
     }
 
     if profile.cpu_family.is_some() {
-        match crate::hwd_misc::get_cpu_info() {
+        match probe.cpu_info() {
             Some(cpu_info) if matches_cpu_filter(profile, &cpu_info) => {},
             _ => return vec![],
         }
     }
 
     if let Some(cpu_hybrid) = profile.cpu_hybrid
-        && cpu_hybrid != crate::hwd_misc::is_hybrid_cpu()
+        && cpu_hybrid != probe.is_hybrid_cpu()
     {
         return vec![];
     }
 
     if let Some(gc_versions) = &profile.gc_versions {
-        if let Some(hwd_gc_versions) = crate::hwd_misc::get_gc_versions() {
+        if let Some(hwd_gc_versions) = probe.gc_versions() {
             return get_all_devices_from_gc_versions(devices, &hwd_gc_versions, gc_versions);
         }
         return vec![];
     }
 
     if let Some(chassis_types) = &profile.chassis_types {
-        let chassis_type = fs::read_to_string("/sys/devices/virtual/dmi/id/chassis_type")
-            .expect("Failed to read chassis type");
-        let chassis_type = chassis_type.trim();
-        if !chassis_types.iter().any(|x| x == chassis_type) {
+        let Some(chassis_type) = probe.chassis_type() else {
+            return vec![];
+        };
+        if !chassis_types.iter().any(|x| x == &chassis_type) {
             return vec![];
         }
     }
 
     if let Some(environment_types) = &profile.environment_types {
-        let environment_type = Exec::cmd("systemd-detect-virt")
-            .arg("--vm")
-            .capture()
-            .expect("Failed to detect environment type")
-            .stdout_str()
-            .trim()
-            .to_string();
+        let Some(environment_type) = probe.environment_type() else {
+            return vec![];
+        };
         if !environment_types.contains(&environment_type) {
             return vec![];
         }
@@ -409,39 +482,37 @@ pub fn get_all_devices_of_profile(devices: &ListOfDevicesT, profile: &Profile) -
         let mut found_device = false;
 
         // Check all devices
-        for i_device_index in 0..devices.len() {
-            let i_device: &Device = devices.get(i_device_index).unwrap();
+        for (i_device_index, i_device) in devices.iter().enumerate() {
             // Check class ids
             let mut found = hwd_id
                 .class_ids
                 .iter()
-                .any(|x| x == "*" || x.to_lowercase() == i_device.class_id.to_lowercase());
+                .any(|x| x == "*" || x.eq_ignore_ascii_case(&i_device.class_id));
             if found {
                 // Check blacklisted class ids
                 found = hwd_id
                     .blacklisted_class_ids
                     .iter()
-                    .any(|x| x.to_lowercase() == i_device.class_id.to_lowercase());
+                    .any(|x| x.eq_ignore_ascii_case(&i_device.class_id));
                 if !found {
                     // Check vendor ids
                     found = hwd_id
                         .vendor_ids
                         .iter()
-                        .any(|x| x == "*" || x.to_lowercase() == i_device.vendor_id.to_lowercase());
+                        .any(|x| x == "*" || x.eq_ignore_ascii_case(&i_device.vendor_id));
                     if found {
                         // Check blacklisted vendor ids
                         found = hwd_id
                             .blacklisted_vendor_ids
                             .iter()
-                            .any(|x| x.to_lowercase() == i_device.vendor_id.to_lowercase());
+                            .any(|x| x.eq_ignore_ascii_case(&i_device.vendor_id));
                         if !found {
                             // Check device ids
                             found = if let Some(dev_name_re) = &dev_name_re {
                                 dev_name_re.is_match(&i_device.device_name)
                             } else {
                                 hwd_id.device_ids.iter().any(|x| {
-                                    x == "*"
-                                        || x.to_lowercase() == i_device.device_id.to_lowercase()
+                                    x == "*" || x.eq_ignore_ascii_case(&i_device.device_id)
                                 })
                             };
                             if found {
@@ -449,7 +520,7 @@ pub fn get_all_devices_of_profile(devices: &ListOfDevicesT, profile: &Profile) -
                                 found = hwd_id
                                     .blacklisted_device_ids
                                     .iter()
-                                    .any(|x| x.to_lowercase() == i_device.device_id.to_lowercase());
+                                    .any(|x| x.eq_ignore_ascii_case(&i_device.device_id));
                                 if !found {
                                     found_device = true;
                                     found_indices.push(i_device_index);
@@ -1279,5 +1350,194 @@ mod tests {
 
         assert!(result.device_profile_map.is_empty());
         assert!(result.skipped_devices.is_empty());
+    }
+
+    struct FakeSysfs {
+        root: std::path::PathBuf,
+        dmi_dir: std::path::PathBuf,
+        cpuinfo_path: std::path::PathBuf,
+        cpu_atom_path: std::path::PathBuf,
+        amdgpu_dir: std::path::PathBuf,
+    }
+
+    impl FakeSysfs {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("chwd-data-test-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let dmi_dir = root.join("sys/devices/virtual/dmi/id");
+            let cpuinfo_path = root.join("proc/cpuinfo");
+            let cpu_atom_path = root.join("sys/devices/cpu_atom/cpus");
+            let amdgpu_dir = root.join("sys/bus/pci/drivers/amdgpu");
+            std::fs::create_dir_all(&dmi_dir).unwrap();
+            std::fs::create_dir_all(cpuinfo_path.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(cpu_atom_path.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&amdgpu_dir).unwrap();
+            Self { root, dmi_dir, cpuinfo_path, cpu_atom_path, amdgpu_dir }
+        }
+
+        fn probe<'a>(&'a self, environment_type: Option<&'a str>) -> data::SysfsProbe<'a> {
+            data::SysfsProbe {
+                dmi_dir: &self.dmi_dir,
+                cpuinfo_path: &self.cpuinfo_path,
+                cpu_atom_path: &self.cpu_atom_path,
+                amdgpu_dir: &self.amdgpu_dir,
+                environment_override: Some(environment_type),
+            }
+        }
+    }
+
+    impl Drop for FakeSysfs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn amd_display_profile() -> crate::profile::Profile {
+        crate::profile::Profile {
+            name: "amd".to_owned(),
+            hwd_ids: vec![crate::profile::HardwareID {
+                class_ids: vec!["0300".to_owned(), "0380".to_owned()],
+                vendor_ids: vec!["1002".to_owned()],
+                device_ids: vec!["*".to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn match_by_pci_ids_case_insensitive_and_blacklists() {
+        let devices = test_data();
+        let sysfs = FakeSysfs::new("pci");
+
+        let mut profile = amd_display_profile();
+        profile.hwd_ids[0].vendor_ids = vec!["1002".to_uppercase()];
+        profile.hwd_ids[0].class_ids = vec!["0300".to_owned(), "0380".to_owned()];
+
+        let matched =
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None));
+        assert_eq!(matched, vec![26, 35]);
+
+        // Blacklisting device_id 7340 leaves only the Vega iGPU (index 26).
+        profile.hwd_ids[0].blacklisted_device_ids = vec!["7340".to_owned()];
+        let matched =
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None));
+        assert_eq!(matched, vec![26]);
+
+        // Matching by device_name_pattern regex narrows down to Navi 14.
+        profile.hwd_ids[0].blacklisted_device_ids.clear();
+        profile.device_name_pattern = Some("Navi 14".to_owned());
+        let matched =
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None));
+        assert_eq!(matched, vec![35]);
+    }
+
+    #[test]
+    fn match_by_product_board_and_chassis_from_fs() {
+        let devices = test_data();
+        let sysfs = FakeSysfs::new("dmi");
+
+        let mut profile = amd_display_profile();
+        profile.hwd_product_name_pattern = Some("ROG Ally".to_owned());
+        profile.board_name_pattern = Some("^RC71L$".to_owned());
+        profile.chassis_types = Some(vec!["30".to_owned(), "31".to_owned()]);
+
+        // Missing DMI files must safely return empty instead of panicking.
+        assert!(
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None))
+                .is_empty()
+        );
+
+        std::fs::write(sysfs.dmi_dir.join("product_name"), "ROG Ally RC71L\n").unwrap();
+        std::fs::write(sysfs.dmi_dir.join("board_name"), "RC71L\n").unwrap();
+        std::fs::write(sysfs.dmi_dir.join("chassis_type"), "30\n").unwrap();
+
+        let matched =
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None));
+        assert_eq!(matched, vec![26, 35]);
+
+        // Non-matching chassis_type rejects the profile.
+        std::fs::write(sysfs.dmi_dir.join("chassis_type"), "3\n").unwrap();
+        assert!(
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn match_by_gc_versions_from_fs() {
+        let devices = test_data();
+        let sysfs = FakeSysfs::new("gc");
+
+        let gc_path = sysfs.amdgpu_dir.join("0000:03:00.0/ip_discovery/die/0/GC/0");
+        std::fs::create_dir_all(&gc_path).unwrap();
+        std::fs::write(gc_path.join("major"), "10\n").unwrap();
+        std::fs::write(gc_path.join("minor"), "1\n").unwrap();
+        std::fs::write(gc_path.join("revision"), "1\n").unwrap();
+
+        let mut profile = amd_display_profile();
+        profile.gc_versions = Some(vec!["10.1.1".to_owned()]);
+
+        let matched =
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None));
+        assert_eq!(matched, vec![35]);
+
+        profile.gc_versions = Some(vec!["11.0.0".to_owned()]);
+        assert!(
+            data::get_all_devices_of_profile_with_probe(&devices, &profile, &sysfs.probe(None))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn match_by_cpu_and_environment_from_fs() {
+        let devices = test_data();
+        let sysfs = FakeSysfs::new("cpu-env");
+
+        std::fs::write(
+            &sysfs.cpuinfo_path,
+            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 154\n",
+        )
+        .unwrap();
+        std::fs::write(&sysfs.cpu_atom_path, "12-19\n").unwrap();
+
+        let mut profile = amd_display_profile();
+        profile.cpu_family = Some("6".to_owned());
+        profile.cpu_models = Some(vec!["154".to_owned()]);
+        profile.cpu_hybrid = Some(true);
+        profile.environment_types = Some(vec!["kvm".to_owned()]);
+
+        let matched = data::get_all_devices_of_profile_with_probe(
+            &devices,
+            &profile,
+            &sysfs.probe(Some("kvm")),
+        );
+        assert_eq!(matched, vec![26, 35]);
+
+        // Non-matching environment rejects the profile.
+        assert!(
+            data::get_all_devices_of_profile_with_probe(
+                &devices,
+                &profile,
+                &sysfs.probe(Some("none")),
+            )
+            .is_empty()
+        );
+
+        // Non-hybrid CPU file rejects cpu_hybrid = true.
+        std::fs::write(&sysfs.cpu_atom_path, "\n").unwrap();
+        assert!(
+            data::get_all_devices_of_profile_with_probe(
+                &devices,
+                &profile,
+                &sysfs.probe(Some("kvm")),
+            )
+            .is_empty()
+        );
     }
 }
