@@ -167,7 +167,6 @@ dependencies = [
  "clap_complete",
  "colored",
  "comfy-table",
- "glob",
  "i18n-embed",
  "i18n-embed-fl",
  "libpci",

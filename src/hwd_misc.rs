@@ -14,6 +14,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+use std::path::Path;
+
 pub struct CpuInfo {
     pub vendor: String,
     pub family: String,
@@ -22,7 +24,12 @@ pub struct CpuInfo {
 
 #[must_use]
 pub fn get_cpu_info() -> Option<CpuInfo> {
-    let content = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    get_cpu_info_from(Path::new("/proc/cpuinfo"))
+}
+
+#[must_use]
+pub(crate) fn get_cpu_info_from(path: &Path) -> Option<CpuInfo> {
+    let content = std::fs::read_to_string(path).ok()?;
     parse_cpu_info(&content)
 }
 
@@ -56,9 +63,8 @@ fn parse_cpu_info(content: &str) -> Option<CpuInfo> {
 /// Non-hybrid dies of hybrid SoCs (e.g. Alder Lake-S without E-cores) still expose the PMU, but
 /// without any Atom CPU in its `cpus` list, so the file has to contain a CPU number.
 #[must_use]
-pub(crate) fn is_hybrid_cpu() -> bool {
-    std::fs::read_to_string("/sys/devices/cpu_atom/cpus")
-        .is_ok_and(|s| s.bytes().any(|b| b.is_ascii_digit()))
+pub(crate) fn is_hybrid_cpu_at(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|s| s.bytes().any(|b| b.is_ascii_digit()))
 }
 
 #[must_use]
@@ -71,29 +77,48 @@ pub fn get_sysfs_busid_from_amdgpu_path(amdgpu_path: &str) -> &str {
 
 // returns Vec of ( sysfs busid, formatted GC version )
 pub fn get_gc_versions() -> Option<Vec<(String, String)>> {
+    get_gc_versions_in(Path::new("/sys/bus/pci/drivers/amdgpu"))
+}
+
+pub(crate) fn get_gc_versions_in(amdgpu_dir: &Path) -> Option<Vec<(String, String)>> {
     use std::fs;
 
-    let ip_match_paths = glob::glob("/sys/bus/pci/drivers/amdgpu/*/ip_discovery/die/*/GC/*/")
-        .expect("Failed to read glob pattern");
+    let mut gc_versions = Vec::new();
+    let device_entries = fs::read_dir(amdgpu_dir).ok()?;
 
-    let gc_versions = ip_match_paths
-        .filter_map(Result::ok)
-        .filter_map(|path| path.to_str().map(std::borrow::ToOwned::to_owned))
-        .filter_map(|ip_match_path| {
-            let sysfs_busid = get_sysfs_busid_from_amdgpu_path(&ip_match_path).to_owned();
+    for device_entry in device_entries.filter_map(Result::ok) {
+        let Some(sysfs_busid) = device_entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let die_dir = device_entry.path().join("ip_discovery/die");
+        let Ok(die_entries) = fs::read_dir(die_dir) else {
+            continue;
+        };
+        for die_entry in die_entries.filter_map(Result::ok) {
+            let gc_dir = die_entry.path().join("GC");
+            let Ok(gc_entries) = fs::read_dir(gc_dir) else {
+                continue;
+            };
+            for gc_entry in gc_entries.filter_map(Result::ok) {
+                let gc_path = gc_entry.path();
+                if !gc_path.is_dir() {
+                    continue;
+                }
+                let (Ok(major), Ok(minor), Ok(revision)) = (
+                    fs::read_to_string(gc_path.join("major")),
+                    fs::read_to_string(gc_path.join("minor")),
+                    fs::read_to_string(gc_path.join("revision")),
+                ) else {
+                    continue;
+                };
+                gc_versions.push((
+                    sysfs_busid.clone(),
+                    format!("{}.{}.{}", major.trim(), minor.trim(), revision.trim()),
+                ));
+            }
+        }
+    }
 
-            let major =
-                fs::read_to_string(format!("{ip_match_path}/major")).ok()?.trim().to_owned();
-            let minor =
-                fs::read_to_string(format!("{ip_match_path}/minor")).ok()?.trim().to_owned();
-            let revision =
-                fs::read_to_string(format!("{ip_match_path}/revision")).ok()?.trim().to_owned();
-
-            Some((sysfs_busid, format!("{major}.{minor}.{revision}")))
-        })
-        .collect::<Vec<_>>();
-
-    // Correctly check for empty Vec:
     if gc_versions.is_empty() { None } else { Some(gc_versions) }
 }
 
@@ -191,5 +216,79 @@ stepping\t: 2
     #[test]
     fn parse_cpu_info_empty() {
         assert!(super::parse_cpu_info("").is_none());
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("chwd-hwd-misc-test-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hybrid_cpu_detects_atom_cpus_file() {
+        let dir = TempDir::new("hybrid");
+        let cpus_file = dir.0.join("cpus");
+
+        assert!(!super::is_hybrid_cpu_at(&cpus_file));
+
+        std::fs::write(&cpus_file, "\n").unwrap();
+        assert!(!super::is_hybrid_cpu_at(&cpus_file));
+
+        std::fs::write(&cpus_file, "12-19\n").unwrap();
+        assert!(super::is_hybrid_cpu_at(&cpus_file));
+    }
+
+    #[test]
+    fn gc_versions_reads_amdgpu_sysfs_tree() {
+        let dir = TempDir::new("gc");
+        let gpu_a = dir.0.join("0000:03:00.0/ip_discovery/die/0/GC/0");
+        let gpu_b = dir.0.join("0000:08:00.0/ip_discovery/die/0/GC/0");
+        let incomplete = dir.0.join("0000:09:00.0/ip_discovery/die/0/GC/0");
+        std::fs::create_dir_all(&gpu_a).unwrap();
+        std::fs::create_dir_all(&gpu_b).unwrap();
+        std::fs::create_dir_all(&incomplete).unwrap();
+
+        std::fs::write(gpu_a.join("major"), "10\n").unwrap();
+        std::fs::write(gpu_a.join("minor"), "1\n").unwrap();
+        std::fs::write(gpu_a.join("revision"), "1\n").unwrap();
+
+        std::fs::write(gpu_b.join("major"), "9\n").unwrap();
+        std::fs::write(gpu_b.join("minor"), "3\n").unwrap();
+        std::fs::write(gpu_b.join("revision"), "0\n").unwrap();
+
+        std::fs::write(incomplete.join("major"), "11\n").unwrap();
+
+        let mut versions = super::get_gc_versions_in(&dir.0).unwrap();
+        versions.sort();
+        assert_eq!(
+            versions,
+            vec![
+                ("0000:03:00.0".to_owned(), "10.1.1".to_owned()),
+                ("0000:08:00.0".to_owned(), "9.3.0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn gc_versions_returns_none_for_missing_or_empty_dir() {
+        let dir = TempDir::new("gc-empty");
+        assert!(super::get_gc_versions_in(&dir.0).is_none());
+        assert!(super::get_gc_versions_in(&dir.0.join("nonexistent")).is_none());
     }
 }
