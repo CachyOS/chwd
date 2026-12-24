@@ -44,6 +44,10 @@ EOF
 no-auto-default=t2_ncm
 EOF
 
+    systemctl enable --now --no-block t2fanrd.service
+"""
+pre_remove = """
+    systemctl disable --now t2fanrd.service
 """
 post_remove = """
     rm -f /etc/mkinitcpio.conf.d/11-chwd.conf
