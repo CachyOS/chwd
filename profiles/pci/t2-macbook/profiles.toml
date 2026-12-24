@@ -44,11 +44,12 @@ EOF
 no-auto-default=t2_ncm
 EOF
 
-    systemctl enable --now t2fanrd.service
+    systemctl enable --now --no-block t2fanrd.service
+"""
+pre_remove = """
+    systemctl disable --now t2fanrd.service
 """
 post_remove = """
-    systemctl disable --now t2fanrd.service
-
     rm -f /etc/mkinitcpio.conf.d/11-chwd.conf
     rm -f /etc/modprobe.d/brcmfmac.conf
     rm -f /etc/modules-load.d/t2.conf
